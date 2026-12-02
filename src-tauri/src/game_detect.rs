@@ -1105,6 +1105,24 @@ pub fn decide_auto_tablet_active(
     None
 }
 
+/// Pure policy for deciding when to run the OS HID drawing-tablet hardware probe (#161):
+/// `decide_auto_tablet_active()` only consults `hid_tablet_present` when a drawing app is active,
+/// so probing every 6s while no drawing app is foreground wastes IOKit/RawInput cycles (and on
+/// macOS repeatedly opened/closed `IOHIDManager` 6,000+ times over 10h of idle).
+/// - When no drawing app is foreground: skip (0 probes).
+/// - On initial entry into a drawing app: probe immediately.
+/// - While remaining inside a drawing app: re-probe every 75 ticks (~30s at 400ms tick).
+pub(crate) fn should_probe_hid_drawing_tablet(
+    drawing_app_active: bool,
+    was_drawing_app: bool,
+    ticks_since_last_probe: u32,
+) -> bool {
+    if !drawing_app_active {
+        return false;
+    }
+    !was_drawing_app || ticks_since_last_probe >= 75
+}
+
 /// Pure policy for switching Windows global mouse capture to zero-blocking passive Raw Input
 /// (`RIDEV_INPUTSINK`) whenever either a PC game OR a heavy DirectX/OpenGL CAD/3D app is active,
 /// preventing `WH_MOUSE_LL` from blocking `RawInputThread` on 1000–8000Hz mice.
@@ -1138,8 +1156,9 @@ pub fn start_game_detection_watcher(
         const TABLET_CLEAR_GRACE_TICKS: u8 = 5;
         let mut cached_drawing_app: Option<&'static str> = None;
         let mut cached_hid_tablet = false;
+        let mut was_drawing_app = false;
+        let mut ticks_since_hid_probe: u32 = 0;
         let mut has_scanned_fg = false;
-        let mut has_scanned_hid = false;
         let mut tick: u32 = 0;
 
         #[cfg(windows)]
@@ -1197,7 +1216,7 @@ pub fn start_game_detection_watcher(
 
             // Every 5 ticks (~2000ms) OR immediately on tick 1 / foreground app switch:
             // refresh foreground game + drawing app + heavy CAD/3D GPU classification;
-            // every 15 ticks (~6000ms): refresh plugged-in HID drawing tablet hardware probe.
+            // only probe plugged-in HID drawing tablet hardware while a drawing app is active (#161).
             let periodic_fg_tick = !has_scanned_fg || tick % 5 == 0;
             #[cfg(windows)]
             let fg_changed = win_impl::foreground_hwnd_changed(&fg_cache);
@@ -1206,27 +1225,6 @@ pub fn start_game_detection_watcher(
             #[cfg(all(not(windows), not(target_os = "macos")))]
             let fg_changed = false;
             let run_fg_scan = periodic_fg_tick || fg_changed;
-            let run_hid_scan = !has_scanned_hid || tick % 15 == 0;
-
-            if run_hid_scan {
-                has_scanned_hid = true;
-                #[cfg(windows)]
-                {
-                    cached_hid_tablet = win_impl::has_hid_drawing_tablet();
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    cached_hid_tablet = mac_impl::has_hid_drawing_tablet();
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    cached_hid_tablet = linux_impl::has_hid_drawing_tablet();
-                }
-                #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
-                {
-                    cached_hid_tablet = false;
-                }
-            }
 
             if run_fg_scan {
                 let is_initial_fg_scan = !has_scanned_fg;
@@ -1312,6 +1310,39 @@ pub fn start_game_detection_watcher(
                             gpu_eco: active || gpu_eco,
                         },
                     );
+                }
+            }
+
+            let drawing_now = cached_drawing_app.is_some();
+            if !drawing_now {
+                cached_hid_tablet = false;
+                was_drawing_app = false;
+                ticks_since_hid_probe = 0;
+            } else {
+                ticks_since_hid_probe = ticks_since_hid_probe.saturating_add(1);
+                if should_probe_hid_drawing_tablet(
+                    drawing_now,
+                    was_drawing_app,
+                    ticks_since_hid_probe,
+                ) {
+                    ticks_since_hid_probe = 0;
+                    was_drawing_app = true;
+                    #[cfg(windows)]
+                    {
+                        cached_hid_tablet = win_impl::has_hid_drawing_tablet();
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        cached_hid_tablet = mac_impl::has_hid_drawing_tablet();
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        cached_hid_tablet = linux_impl::has_hid_drawing_tablet();
+                    }
+                    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+                    {
+                        cached_hid_tablet = false;
+                    }
                 }
             }
 
@@ -1626,9 +1657,6 @@ mod mac_impl {
     use super::{
         classify_macos_drawing_app, classify_macos_foreground, classify_macos_heavy_gpu_app,
     };
-    use objc2::msg_send;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::NSString;
     use std::ffi::c_void;
 
     type CFAllocatorRef = *const c_void;
@@ -1685,24 +1713,10 @@ mod mac_impl {
         fn IOHIDManagerCopyDevices(manager: IOHIDManagerRef) -> CFSetRef;
     }
 
-    /// Cheap frontmost PID change probe (~0% CPU) so macOS switches into/out of Game Eco or
-    /// Tablet Mode within ~400ms instead of waiting for the 2000ms periodic scan.
+    /// Cheap lock-free frontmost PID change probe reading our main-thread `NSWorkspace` event cache
+    /// (~0% CPU, zero background Objective-C / LaunchServices IPC) (#161).
     pub fn foreground_pid_changed(last_pid: &mut i32) -> bool {
-        let cur = objc2::rc::autoreleasepool(|_| unsafe {
-            let Some(cls) = AnyClass::get(c"NSWorkspace") else {
-                return 0;
-            };
-            let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
-            if ws.is_null() {
-                return 0;
-            }
-            let app: *mut AnyObject = msg_send![ws, frontmostApplication];
-            if app.is_null() {
-                return 0;
-            }
-            let pid: i32 = msg_send![app, processIdentifier];
-            pid
-        });
+        let cur = crate::macos_window::cached_frontmost_pid();
         if cur != *last_pid {
             *last_pid = cur;
             true
@@ -1713,8 +1727,10 @@ mod mac_impl {
 
     /// Non-blocking IOKit HID probe for connected pen/stylus digitizers (UsagePage `0x0D`) so
     /// macOS drawing tablets auto-switch KuroCat into Tablet Mode in Photoshop/CSP/Krita/Blender.
+    /// Wrapped in an explicit `autoreleasepool` so modern ObjC-backed HID elements never leak on
+    /// this plain Rust worker thread (#161).
     pub fn has_hid_drawing_tablet() -> bool {
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let mgr = IOHIDManagerCreate(std::ptr::null(), K_IO_HID_OPTIONS_TYPE_NONE);
             if mgr.is_null() {
                 return false;
@@ -1755,6 +1771,7 @@ mod mac_impl {
                         }
                         let _ = IOHIDManagerClose(mgr, K_IO_HID_OPTIONS_TYPE_NONE);
                     }
+                    IOHIDManagerSetDeviceMatching(mgr, std::ptr::null());
                     CFRelease(dict);
                 }
             }
@@ -1766,40 +1783,19 @@ mod mac_impl {
             }
             CFRelease(mgr as CFTypeRef);
             found
-        }
+        })
     }
 
     pub fn detect_foreground() -> (Option<String>, Option<&'static str>, bool) {
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let Some(cls) = AnyClass::get(c"NSWorkspace") else {
-                return (None, None, false);
-            };
-            let ws: *mut AnyObject = msg_send![cls, sharedWorkspace];
-            if ws.is_null() {
-                return (None, None, false);
-            }
-            let app: *mut AnyObject = msg_send![ws, frontmostApplication];
-            if app.is_null() {
-                return (None, None, false);
-            }
-            let bid_obj: *const NSString = msg_send![app, bundleIdentifier];
-            let name_obj: *const NSString = msg_send![app, localizedName];
-            let bid = if !bid_obj.is_null() {
-                (*bid_obj).to_string()
-            } else {
-                String::new()
-            };
-            let name = if !name_obj.is_null() {
-                (*name_obj).to_string()
-            } else {
-                String::new()
-            };
-            (
-                classify_macos_foreground(&bid, &name),
-                classify_macos_drawing_app(&bid, &name),
-                classify_macos_heavy_gpu_app(&bid, &name),
-            )
-        })
+        let front = crate::macos_window::cached_frontmost_app();
+        if front.pid <= 0 {
+            return (None, None, false);
+        }
+        (
+            classify_macos_foreground(&front.bundle_id, &front.localized_name),
+            classify_macos_drawing_app(&front.bundle_id, &front.localized_name),
+            classify_macos_heavy_gpu_app(&front.bundle_id, &front.localized_name),
+        )
     }
 }
 
@@ -2136,5 +2132,21 @@ mod tests {
         assert!(should_use_passive_raw_mouse(false, true));
         // Both active simultaneously (e.g. during Alt-Tab grace window) -> stay passive
         assert!(should_use_passive_raw_mouse(true, true));
+    }
+
+    #[test]
+    fn hid_drawing_tablet_probe_skips_when_idle_and_probes_on_drawing_app_entry() {
+        use super::should_probe_hid_drawing_tablet;
+
+        // No drawing app foreground -> never open IOHIDManager / RawInput tablet probe
+        assert!(!should_probe_hid_drawing_tablet(false, false, 0));
+        assert!(!should_probe_hid_drawing_tablet(false, true, 100));
+        // Entering a drawing app -> probe immediately on tick 1
+        assert!(should_probe_hid_drawing_tablet(true, false, 1));
+        // Remaining inside a drawing app -> throttle to every 75 ticks (~30s)
+        assert!(!should_probe_hid_drawing_tablet(true, true, 1));
+        assert!(!should_probe_hid_drawing_tablet(true, true, 74));
+        assert!(should_probe_hid_drawing_tablet(true, true, 75));
+        assert!(should_probe_hid_drawing_tablet(true, true, 120));
     }
 }

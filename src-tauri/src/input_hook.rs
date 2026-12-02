@@ -2968,6 +2968,7 @@ pub mod macos_hook {
         fn CGRequestListenEventAccess() -> bool;
         fn CGEventSourceFlagsState(state_id: i32) -> u64;
         fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+        fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
         fn CGEventTapCreate(
             tap: u32,
             place: u32,
@@ -3999,9 +4000,26 @@ pub mod macos_hook {
     // kCGEventSourceStateCombinedSessionState = 0; works without Accessibility / Input Monitoring
     // permissions so macOS users can always hold Option or drag the pet reliably.
     const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    const K_CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
     const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
     const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
     const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+
+    /// Zero-allocation CoreGraphics idle time since the last keyboard/mouse/scroll/trackpad event
+    /// across the combined session (works without Accessibility or Input Monitoring permissions).
+    pub fn seconds_since_last_input() -> f64 {
+        let secs = unsafe {
+            CGEventSourceSecondsSinceLastEventType(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_ANY_INPUT_EVENT_TYPE,
+            )
+        };
+        if secs.is_finite() && secs >= 0.0 {
+            secs
+        } else {
+            0.0
+        }
+    }
 
     pub fn is_alt_pressed() -> bool {
         let flags = unsafe { CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE) };
