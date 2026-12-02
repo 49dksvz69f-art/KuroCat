@@ -2906,6 +2906,9 @@ export class KuroCatEngine3D {
       this.renderer.setSize(w, h, false);
     }
     if (g) {
+      // Anchor camera.aspect to the un-expanded base stage before applying setViewOffset so
+      // a prior wide-window resize (e.g. delayed Wayland/KWin shrink, #210) never stretches framing.
+      this.camera.aspect = g.baseWidth / Math.max(1, g.baseHeight);
       // Extend the original frustum beyond the desk. Its original pixels and
       // the camera distance calculated from its aspect keep their placement.
       this.camera.setViewOffset(g.baseWidth, g.baseHeight, -g.offsetX, -g.offsetY, w, h);
@@ -5587,7 +5590,7 @@ export class KuroCatEngine3D {
     if (this.film) {
       const film = this.film;
       const previousFilmTime = film.player.currentTime;
-      const state = film.player.poll(this.gameActive || this.fpsCap === 30 ? 30 : 50);
+      const state = film.player.poll((this.gameActive && this.fpsCap !== 60) || this.fpsCap === 30 ? 30 : 50);
       const filmTime = film.player.currentTime;
       if (this.handoverInterrupted()) {
         this.cancelHandover();

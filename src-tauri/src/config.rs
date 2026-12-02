@@ -1115,6 +1115,16 @@ mod tests {
     }
 
     #[test]
+    fn fps_cap_normalizes_auto_60_and_30_modes() {
+        assert_eq!(default_fps_cap(), 0);
+        assert_eq!(normalize_fps_cap(0), 0);
+        assert_eq!(normalize_fps_cap(60), 60);
+        assert_eq!(normalize_fps_cap(30), 30);
+        assert_eq!(normalize_fps_cap(120), 0);
+        assert_eq!(normalize_fps_cap(45), 0);
+    }
+
+    #[test]
     fn typing_sound_profile_round_trips_and_defaults_on_invalid_values() {
         let mut settings = serde_json::to_value(AppSettings::default()).unwrap();
         settings["typingSoundEnabled"] = serde_json::json!(true);
