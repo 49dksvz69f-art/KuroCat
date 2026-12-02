@@ -2024,6 +2024,7 @@ fn tool_definitions() -> Value {
                     "soundEnabled": { "type": "boolean" },
                     "idlePurrEnabled": { "type": "boolean", "description": "Play soft purring during idle keyboard kneading (default: false)." },
                     "typingSoundEnabled": { "type": "boolean" },
+                    "typingSoundProfile": { "type": "string", "enum": ["default", "linear", "tactile", "clicky"], "description": "Keyboard switch sound profile." },
                     "soundVolume": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Master sound volume from 0.0 (0%) to 1.0 (100%, default)." },
                     "soundMuted": { "type": "boolean", "description": "Mute all KuroCat sounds when true (default: false)." },
                     "expressionHotkeys": { "type": "boolean", "description": "Enable global Alt+Shift+1..6 / 0 expression hotkeys synced to desktop pet and OBS (default: true)." },
@@ -2032,7 +2033,7 @@ fn tool_definitions() -> Value {
                     "yieldOnFullscreen": { "type": "boolean", "description": "Automatically yield behind fullscreen videos and games while keeping always-on-top over normal and maximized windows (default: false)." },
                     "clickThroughLocked": { "type": "boolean" },
                     "eyeGazeMode": { "type": "string", "enum": ["screen", "window"], "description": "Eye tracking reference: 'screen' (screen-center basis to avoid corner eye-rolling, default) or 'window' (classic pet-window-relative tracking)." },
-                    "fpsCap": { "type": "integer", "enum": [0, 30, 60], "description": "Frame rate cap: 0 (auto 60), 30 (eco), or 60." },
+                    "fpsCap": { "type": "integer", "enum": [0, 30, 60], "description": "Frame rate mode: 0 (auto 60 FPS with 30 FPS game/CAD eco), 60 (always 60 FPS, disables game/CAD frame throttling), or 30 (always 30 FPS eco)." },
                     "language": { "type": "string", "enum": ["auto", "zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR", "es-ES", "pt-BR", "ru-RU", "de-DE"] },
                     "liveCaptureEnabled": { "type": "boolean", "description": "Enable/open the borderless chroma-key capture window ('KuroCat Live') for Live Companion Window Capture." },
                     "liveChromaColor": { "type": "string", "enum": ["blue", "green", "magenta"], "description": "Chroma-key background color for the KuroCat Live capture window ('blue', 'green', or 'magenta')." },
@@ -2346,6 +2347,9 @@ fn execute_tool(
             }
             if let Some(b) = args.get("typingSoundEnabled").and_then(|v| v.as_bool()) {
                 s.typing_sound_enabled = b;
+            }
+            if let Some(profile) = args.get("typingSoundProfile") {
+                s.typing_sound_profile = crate::config::TypingSoundProfile::from_setting(profile);
             }
             if let Some(vol) = args.get("soundVolume").and_then(|v| v.as_f64()) {
                 s.sound_volume = crate::config::normalize_sound_volume(vol);
