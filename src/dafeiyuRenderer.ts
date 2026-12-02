@@ -630,7 +630,7 @@ export class DaFeiYuRenderer {
       const out = document.createElement('canvas');
       out.width = cropW;
       out.height = cropH;
-      const octx = out.getContext('2d');
+      const octx = out.getContext('2d', { willReadFrequently: true }) ?? out.getContext('2d');
       if (!octx) return null;
       octx.putImageData(idata, 0, 0);
       this.hairBangsCanvas = out;
