@@ -450,6 +450,7 @@ pub fn ensure_on_screen(
     let win = window.clone();
     run_on_main_sync(window.app_handle(), move |_| {
         ensure_frontmost_app_watcher_on_main();
+        ensure_display_sleep_watcher_on_main(win.app_handle());
         with_native_window(&win, |mtm, native| {
             let cur = native.frame();
             let screen_pairs = collect_screen_rect_pairs(mtm);
@@ -502,6 +503,7 @@ pub fn setup_initial_window(
 
     run_on_main_sync(window.app_handle(), move |_| {
         ensure_frontmost_app_watcher_on_main();
+        ensure_display_sleep_watcher_on_main(win.app_handle());
         with_native_window(&win, |mtm, native| {
             apply_fullscreen_behavior_on_main(
                 win.app_handle(),
@@ -674,6 +676,67 @@ pub struct MacFrontmostApp {
 static FRONTMOST_PID: AtomicI32 = AtomicI32::new(0);
 static FRONTMOST_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static FRONTMOST_APP_CACHE: OnceLock<RwLock<MacFrontmostApp>> = OnceLock::new();
+static DISPLAY_SLEEPING: AtomicBool = AtomicBool::new(false);
+static DISPLAY_SLEEP_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free O(1) check of whether macOS displays are asleep or the user session is locked (#161).
+#[inline]
+pub fn is_display_sleeping() -> bool {
+    DISPLAY_SLEEPING.load(Ordering::Acquire)
+}
+
+/// Observes macOS display sleep, system sleep, and screen-lock / fast-user-switch transitions so
+/// background watchers and the WebView render loop suspend immediately at 0 FPS and release idle
+/// caches whenever the screen is off (#161).
+pub fn ensure_display_sleep_watcher_on_main(app: &AppHandle) {
+    if DISPLAY_SLEEP_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let sleep_app = app.clone();
+    let wake_app = app.clone();
+    objc2::rc::autoreleasepool(|_| {
+        let center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let screens_sleep = NSString::from_str("NSWorkspaceScreensDidSleepNotification");
+        let will_sleep = NSString::from_str("NSWorkspaceWillSleepNotification");
+        let session_resign = NSString::from_str("NSWorkspaceSessionDidResignActiveNotification");
+        let screens_wake = NSString::from_str("NSWorkspaceScreensDidWakeNotification");
+
+        let on_sleep = RcBlock::new(move |_: NonNull<NSNotification>| {
+            if !DISPLAY_SLEEPING.swap(true, Ordering::AcqRel) {
+                let _ = sleep_app.emit_to("main", "kuro-display-sleep", true);
+            }
+            trim_idle_memory(&sleep_app, true);
+        });
+        let on_wake = RcBlock::new(move |_: NonNull<NSNotification>| {
+            if DISPLAY_SLEEPING.swap(false, Ordering::AcqRel) {
+                let _ = wake_app.emit_to("main", "kuro-display-sleep", false);
+            }
+        });
+        // NSWorkspace's notification center retains these observers for the lifetime of the app.
+        unsafe {
+            for name in [&*screens_sleep, &*will_sleep, &*session_resign] {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    Some(&NSOperationQueue::mainQueue()),
+                    &on_sleep,
+                );
+            }
+            for name in [
+                &*screens_wake,
+                NSWorkspaceDidWakeNotification,
+                NSWorkspaceSessionDidBecomeActiveNotification,
+            ] {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    None,
+                    Some(&NSOperationQueue::mainQueue()),
+                    &on_wake,
+                );
+            }
+        }
+    });
+}
 
 fn frontmost_app_store() -> &'static RwLock<MacFrontmostApp> {
     FRONTMOST_APP_CACHE.get_or_init(|| RwLock::new(MacFrontmostApp::default()))

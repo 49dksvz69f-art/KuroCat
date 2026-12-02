@@ -281,6 +281,7 @@ static PEN_EPOCH: OnceLock<Instant> = OnceLock::new();
 static PEN_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_LAST_SEEN_MS: AtomicU64 = AtomicU64::new(0);
 static FOCUS_TRIGGER_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_MOUSE_EMIT_MS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn monotonic_ms() -> u64 {
@@ -298,6 +299,17 @@ pub(crate) fn record_focus_trigger_input() {
 /// moving the cursor/reading, yet react instantly the moment they click or press Tab/type.
 pub fn has_recent_key_or_click(window_ms: u64) -> bool {
     let ts = FOCUS_TRIGGER_INPUT_MS.load(Ordering::Relaxed);
+    if ts == 0 {
+        return false;
+    }
+    monotonic_ms().saturating_sub(ts) <= window_ms
+}
+
+/// Returns `true` when the global input hook has emitted a `MouseMove` event within `window_ms`.
+/// Used by `start_hit_test_loop` to avoid redundant off-pet `kuro-cursor` WebView IPC while
+/// `kuro-input` (`MouseMove`) is already driving screen-mode eye gaze (#161).
+pub fn has_recent_global_mouse_emit(window_ms: u64) -> bool {
+    let ts = GLOBAL_MOUSE_EMIT_MS.load(Ordering::Relaxed);
     if ts == 0 {
         return false;
     }
@@ -829,8 +841,18 @@ pub fn start_global_hooks(app: AppHandle) {
         };
 
         let emit_input = |app: &AppHandle, ev: InputEvent| {
+            if matches!(ev, InputEvent::MouseMove { .. }) {
+                GLOBAL_MOUSE_EMIT_MS.store(monotonic_ms(), Ordering::Relaxed);
+            }
             crate::obs::broadcast_input(&ev);
-            let _ = app.emit("kuro-input", ev);
+            // Target `"main"` (and `"live"` only when Live Capture is open) instead of broadcasting
+            // to hidden auxiliary WebViews like `"menu"`, cutting macOS WKWebView IPC churn (#161).
+            if crate::is_live_window_open() {
+                let _ = app.emit_to("main", "kuro-input", ev.clone());
+                let _ = app.emit_to("live", "kuro-input", ev);
+            } else {
+                let _ = app.emit_to("main", "kuro-input", ev);
+            }
         };
 
         let release_all_held =
@@ -931,6 +953,14 @@ pub fn start_global_hooks(app: AppHandle) {
 
         loop {
             let mouse_min_gap = if crate::game_detect::is_heavy_gpu_app_active() {
+                if cfg!(target_os = "macos") {
+                    Duration::from_millis(66)
+                } else {
+                    Duration::from_millis(50)
+                }
+            } else if cfg!(target_os = "macos") {
+                // Spring-smoothed eye gaze & desk mouse motion look identical at 20 Hz while
+                // cutting macOS WKWebView evaluateJavaScript IPC churn by ~35% (#161).
                 Duration::from_millis(50)
             } else {
                 Duration::from_millis(33)
@@ -1295,7 +1325,23 @@ fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
 
 #[cfg(target_os = "macos")]
 fn normalize_screen_point(x: i32, y: i32) -> (f64, f64) {
-    let (w, h) = macos_hook::main_display_size();
+    use std::cell::Cell;
+
+    thread_local! {
+        static CACHE: Cell<(Instant, f64, f64)> =
+            Cell::new((Instant::now() - Duration::from_secs(10), 1440.0, 900.0));
+    }
+
+    let (w, h) = CACHE.with(|c| {
+        let (ts, cw, ch) = c.get();
+        if ts.elapsed() >= Duration::from_secs(2) {
+            let (nw, nh) = macos_hook::main_display_size();
+            c.set((Instant::now(), nw, nh));
+            (nw, nh)
+        } else {
+            (cw, ch)
+        }
+    });
     let nx = (x as f64 / w.max(1.0)).clamp(0.0, 1.0);
     let ny = (y as f64 / h.max(1.0)).clamp(0.0, 1.0);
     (nx, ny)
@@ -3486,7 +3532,7 @@ pub mod macos_hook {
     }
 
     pub fn cursor_pos_points() -> Option<(f64, f64)> {
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let ev = CGEventCreate(std::ptr::null());
             if ev.is_null() {
                 return None;
@@ -3494,7 +3540,7 @@ pub mod macos_hook {
             let pt = CGEventGetLocation(ev);
             CFRelease(ev as *const c_void);
             Some((pt.x, pt.y))
-        }
+        })
     }
 
     const MACOS_BUNDLE_ID: &str = "com.kurocat.pet";

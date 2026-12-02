@@ -719,6 +719,51 @@ fn macos_hit_test_idle_plan(
     }
 }
 
+/// Decides whether `start_hit_test_loop` needs to emit a `kuro-cursor` WebView event (#161).
+/// In default `"screen"` gaze mode, `kuro-input` (`MouseMove`) already drives global eye gaze
+/// once the cursor leaves the pet's local-gaze halo (`hypot(rx-0.5, ry-0.42) > 0.95`), so
+/// suppressing off-pet `kuro-cursor` events avoids redundant WKWebView/WebView2 IPC.
+#[allow(clippy::too_many_arguments)]
+fn should_emit_kuro_cursor(
+    state_changed: bool,
+    cursor_moved: bool,
+    gap_elapsed: bool,
+    inside_pet: bool,
+    last_inside_pet: bool,
+    over_cat: bool,
+    last_over_cat: bool,
+    alt_override: bool,
+    last_alt_override: bool,
+    near_local_gaze: bool,
+    last_near_local_gaze: bool,
+    eye_gaze_is_window: bool,
+    has_recent_global_mouse: bool,
+) -> bool {
+    if state_changed {
+        return true;
+    }
+    if !cursor_moved || !gap_elapsed {
+        return false;
+    }
+    eye_gaze_is_window
+        || !has_recent_global_mouse
+        || inside_pet
+        || last_inside_pet
+        || over_cat
+        || last_over_cat
+        || alt_override
+        || last_alt_override
+        || near_local_gaze
+        || last_near_local_gaze
+}
+
+static LIVE_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn is_live_window_open() -> bool {
+    LIVE_WINDOW_OPEN.load(Ordering::Acquire)
+}
+
 #[cfg(target_os = "macos")]
 fn macos_window_geom_cache() -> &'static Mutex<MacWindowGeomCache> {
     static CACHE: std::sync::OnceLock<Mutex<MacWindowGeomCache>> = std::sync::OnceLock::new();
@@ -963,6 +1008,7 @@ pub fn shutdown_pet_windows() {
 /// synchronous Tauri commands and tray menu handlers never deadlock the Windows UI message loop.
 pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
     if !enabled {
+        LIVE_WINDOW_OPEN.store(false, Ordering::Release);
         if let Some(w) = app.get_webview_window("live") {
             let _ = w.destroy();
         }
@@ -971,6 +1017,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
 
     let (lw, lh) = window_dimensions(layout, 1.0);
     if let Some(existing) = app.get_webview_window("live") {
+        LIVE_WINDOW_OPEN.store(true, Ordering::Release);
         let _ = existing.set_size(Size::Logical(LogicalSize::new(lw, lh)));
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -1036,8 +1083,11 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
             Ok(w) => {
                 #[cfg(windows)]
                 win_apply_webview_low_memory(&w);
+                #[cfg(target_os = "macos")]
+                macos_window::apply_webview_low_memory(&w);
                 #[cfg(target_os = "linux")]
                 linux_webview::apply_low_memory(&w);
+                LIVE_WINDOW_OPEN.store(true, Ordering::Release);
                 w
             }
             Err(err) => {
@@ -1054,6 +1104,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
             (s.live_capture_enabled, s.keyboard_layout.clone())
         };
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) || !still_enabled {
+            LIVE_WINDOW_OPEN.store(false, Ordering::Release);
             let _ = created.destroy();
             return;
         }
@@ -1065,6 +1116,7 @@ pub fn sync_live_capture_window(app: &AppHandle, enabled: bool, layout: &str) {
         let app_ev = app_c.clone();
         created.on_window_event(move |event| match event {
             tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                LIVE_WINDOW_OPEN.store(false, Ordering::Release);
                 if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
                     return;
                 }
@@ -6981,6 +7033,7 @@ fn start_hit_test_loop(
         let mut last_inside_pet = false;
         let mut last_alt_override = false;
         let mut last_effective_locked = false;
+        let mut last_near_local_gaze = false;
         let mut last_cursor_emit = Instant::now() - Duration::from_secs(1);
         let mut sleep_ms: u64 = 25;
         #[cfg(windows)]
@@ -7046,6 +7099,13 @@ fn start_hit_test_loop(
                     mac_lbtn_was_down = true;
                 }
                 sleep_ms = 120;
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            if macos_window::is_display_sleeping() {
+                mac_press_start = None;
+                mac_lbtn_was_down = true;
+                sleep_ms = 500;
                 continue;
             }
             if cached_main_win.is_none() {
@@ -7435,7 +7495,15 @@ fn start_hit_test_loop(
             let rx = (cx - pet_x) as f64 / w;
             let ry = (cy - pet_y) as f64 / h;
             let inside = rx >= 0.0 && rx <= 1.0 && ry >= 0.0 && ry <= 1.0;
-            let (locked, always_on_top, yield_on_fullscreen, layout_str, cur_scale, is_2d_stage) = {
+            let (
+                locked,
+                always_on_top,
+                yield_on_fullscreen,
+                layout_str,
+                cur_scale,
+                is_2d_stage,
+                eye_gaze_is_window,
+            ) = {
                 let s = settings.lock().unwrap();
                 let layout = match s.keyboard_layout.as_str() {
                     "108" => "108",
@@ -7450,6 +7518,7 @@ fn start_hit_test_loop(
                     layout,
                     s.scale.clamp(0.20, 1.50),
                     use_2d,
+                    s.eye_gaze_mode == "window",
                 )
             };
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -7864,7 +7933,8 @@ fn start_hit_test_loop(
                             if dist < 6.0 {
                                 let client_x = (px - win_x) as f64 / sf.max(0.1);
                                 let client_y = (py - win_y) as f64 / sf.max(0.1);
-                                let _ = app.emit(
+                                let _ = app.emit_to(
+                                    "main",
                                     "kuro-native-tap",
                                     serde_json::json!({
                                         "clientX": client_x,
@@ -7986,7 +8056,8 @@ fn start_hit_test_loop(
                             let inv_sf = 1.0 / sf.max(0.1);
                             let client_x = px - (win_x as f64 * inv_sf);
                             let client_y = py - (win_y as f64 * inv_sf);
-                            let _ = app.emit(
+                            let _ = app.emit_to(
+                                "main",
                                 "kuro-native-tap",
                                 serde_json::json!({
                                     "clientX": client_x,
@@ -8014,19 +8085,42 @@ fn start_hit_test_loop(
             } else {
                 Duration::from_millis(45)
             };
+            let gap_elapsed = last_cursor_emit.elapsed() >= min_emit_gap;
+            let near_local_gaze = (pet_rx - 0.5).hypot(pet_ry - 0.42) <= 0.95;
+            let has_recent_global_mouse = input_hook::has_recent_global_mouse_emit(1_500);
 
-            if state_changed || (cursor_moved && last_cursor_emit.elapsed() >= min_emit_gap) {
+            #[cfg(target_os = "linux")]
+            if cursor_moved
+                && gap_elapsed
+                && !input_hook::linux_hook::has_recent_motion_event(300)
+            {
+                input_hook::linux_hook::emit_polled_mouse_move(cx, cy);
+            }
+
+            if should_emit_kuro_cursor(
+                state_changed,
+                cursor_moved,
+                gap_elapsed,
+                inside_pet,
+                last_inside_pet,
+                over_cat,
+                last_over_cat,
+                alt_override,
+                last_alt_override,
+                near_local_gaze,
+                last_near_local_gaze,
+                eye_gaze_is_window,
+                has_recent_global_mouse,
+            ) {
                 last_cursor = (cx, cy);
                 last_over_cat = over_cat;
                 last_inside_pet = inside_pet;
                 last_alt_override = alt_override;
                 last_effective_locked = effective_locked;
+                last_near_local_gaze = near_local_gaze;
                 last_cursor_emit = Instant::now();
-                #[cfg(target_os = "linux")]
-                if cursor_moved && !input_hook::linux_hook::has_recent_motion_event(300) {
-                    input_hook::linux_hook::emit_polled_mouse_move(cx, cy);
-                }
-                let _ = app.emit(
+                let _ = app.emit_to(
+                    "main",
                     "kuro-cursor",
                     WindowCursorInfo {
                         rel_x: pet_rx,
@@ -11300,5 +11394,38 @@ mod side_menu_layout_tests {
         // Deep idle (>= 30s) away from pet -> skip CGEventCreate and sleep 300ms
         assert_eq!(super::macos_hit_test_idle_plan(30.0, true, false, false), (true, 300));
         assert_eq!(super::macos_hit_test_idle_plan(36000.0, true, false, false), (true, 300));
+    }
+
+    #[test]
+    fn kuro_cursor_emit_skips_far_off_pet_noise_in_screen_gaze_mode() {
+        // Far from pet in default screen gaze mode with active global mouse hook -> suppress IPC
+        assert!(!super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, false, true
+        ));
+        // Entering or leaving local-gaze halo -> must emit
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, true, false, true
+        ));
+        // Inside pet or state transition -> always emit
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, true, false, false, false, false, false, true, false, false, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            true, false, false, false, false, false, false, false, false, false, false, false, true
+        ));
+        // Window eye-gaze mode or missing global mouse hook -> emit so eye gaze stays responsive
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, true, true
+        ));
+        assert!(super::should_emit_kuro_cursor(
+            false, true, true, false, false, false, false, false, false, false, false, false, false
+        ));
+        // Rate-limited when no state change
+        assert!(!super::should_emit_kuro_cursor(
+            false, true, false, true, true, true, true, false, false, true, true, true, false
+        ));
     }
 }

@@ -229,9 +229,10 @@ const AMBIENT_FRAME_MS = 44;      // ~22.7 FPS (matches 33-45ms global cursor/mo
 const IDLE_FRAME_MS = 66;         // ~15.2 FPS (calm awake breathing & gentle tail sway)
 const DEEP_SLEEP_FRAME_MS = 100;  // ~10.0 FPS (first 30s of deep sleep loaf & slow floating Zzz)
 const DEEP_SLEEP_ECO_FRAME_MS = 250; // ~4.0 FPS (30s-5min uninterrupted deep sleep)
-const DEEP_SLEEP_HIBERNATE_FRAME_MS = 500; // ~2.0 FPS (>5min idle; reduces WebKit GPU compositing 5x, #161)
+const DEEP_SLEEP_HIBERNATE_FRAME_MS = 500; // ~2.0 FPS (5-10min idle; reduces WebKit GPU compositing 5x, #161)
 const DEEP_SLEEP_ECO_AFTER_MS = 30_000;
 const DEEP_SLEEP_HIBERNATE_AFTER_MS = 300_000;
+const DEEP_SLEEP_ZERO_FPS_AFTER_MS = 600_000; // >=10min uninterrupted deep sleep -> 0 FPS static sleep freeze (#161)
 const KEYBOARD_HIT_HALF_WIDTH_RATIO = 0.54;
 const KEYBOARD_HIT_HALF_HEIGHT_RATIO = 0.56;
 // A tail pat is a one-shot gesture (lift 24px, then slap down). Replaying it for every keystroke of a typing
@@ -244,6 +245,10 @@ const TAIL_CROSS_BLEND_RATE = 9;
 export class KuroCatEngine {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
+  private isMacDesktop = false;
+  private running = false;
+  private hibernated = false;
+  private displaySleeping = false;
   private rafId: number | null = null;
   private idleFrameTimer: number | null = null;
   private pacingTier: RenderPacingTier = 'action';
@@ -2185,7 +2190,16 @@ export class KuroCatEngine {
   constructor(canvas: HTMLCanvasElement, options?: { embedded?: boolean }) {
     this.canvas = canvas;
     this.embedded = Boolean(options?.embedded);
-    const ctx = canvas.getContext('2d');
+    this.isMacDesktop =
+      !this.embedded &&
+      typeof navigator !== 'undefined' &&
+      /Mac/i.test(navigator.platform || navigator.userAgent);
+    // On macOS WKWebView, opting the compact 2D pet canvas out of WebKit GPU acceleration via
+    // `willReadFrequently: true` keeps rendering on lean CPU CoreGraphics bitmaps (<1 ms/frame on
+    // Apple Silicon) and avoids GPU-process RemoteImageBuffer / IOSurface / Metal buildup (#161).
+    const ctx = this.isMacDesktop
+      ? (canvas.getContext('2d', { alpha: true, willReadFrequently: true }) ?? canvas.getContext('2d'))
+      : canvas.getContext('2d');
     if (!ctx) throw new Error('Could not initialize 2D canvas context');
     this.ctx = ctx;
 
@@ -2234,7 +2248,10 @@ export class KuroCatEngine {
   }
 
   public resize(): void {
-    const dpr = Math.min(2, Math.max(window.devicePixelRatio || 1, 1));
+    // Cap macOS 2D backing store at 1.5x DPR (44% smaller pixel/IOSurface footprint on Retina
+    // while keeping vector paths and key legends crisp, matching 3D mode's 1.25x DPR cap, #161).
+    const maxDpr = this.isMacDesktop ? 1.5 : 2;
+    const dpr = Math.min(maxDpr, Math.max(window.devicePixelRatio || 1, 1));
     const parent = this.canvas.parentElement;
     const cssW = Math.max(
       1,
@@ -2258,6 +2275,9 @@ export class KuroCatEngine {
   }
 
   public start(): void {
+    this.running = true;
+    this.hibernated = false;
+    if (this.displaySleeping) return;
     if (this.rafId !== null || this.idleFrameTimer !== null) return;
     const now = performance.now();
     this.lastTime = now;
@@ -2272,6 +2292,8 @@ export class KuroCatEngine {
   }
 
   public stop(): void {
+    this.running = false;
+    this.hibernated = false;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     if (this.idleFrameTimer !== null) window.clearTimeout(this.idleFrameTimer);
     this.rafId = null;
@@ -2281,6 +2303,26 @@ export class KuroCatEngine {
     this.directRafPrevMs = 0;
     this.lastRenderMs = 0;
     this.lastRenderPerfMs = 0;
+  }
+
+  public setDisplaySleeping(sleeping: boolean): void {
+    const next = Boolean(sleeping);
+    if (this.displaySleeping === next) return;
+    this.displaySleeping = next;
+    if (next) {
+      if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+      if (this.idleFrameTimer !== null) window.clearTimeout(this.idleFrameTimer);
+      this.rafId = null;
+      this.idleFrameTimer = null;
+      this.directRafPrevMs = 0;
+    } else if (this.running && this.rafId === null && this.idleFrameTimer === null) {
+      this.hibernated = false;
+      this.lastTime = performance.now();
+      this.lastRenderMs = 0;
+      this.lastRenderPerfMs = 0;
+      this.directRafPrevMs = 0;
+      this.rafId = requestAnimationFrame(this.renderFrame);
+    }
   }
 
   public releaseCachedResources(): void {
@@ -2405,16 +2447,22 @@ export class KuroCatEngine {
   private scheduleNextFrame(tier: RenderPacingTier, sleepMs: number): void {
     this.rafId = null;
     this.pacingTier = tier;
+    if (!this.running || this.displaySleeping) return;
     if (this.idleFrameTimer !== null) {
       window.clearTimeout(this.idleFrameTimer);
     }
     this.idleFrameTimer = window.setTimeout(() => {
       this.idleFrameTimer = null;
+      if (!this.running || this.displaySleeping) return;
       this.rafId = requestAnimationFrame(this.renderFrame);
     }, sleepMs);
   }
 
   private readonly renderFrame = (now: number): void => {
+    if (!this.running || this.displaySleeping) {
+      this.rafId = null;
+      return;
+    }
     const frameId = this.rafId;
     const workStart = performance.now();
 
@@ -2512,10 +2560,27 @@ export class KuroCatEngine {
     //   * 120-240Hz / ProMotion VRR normal: 60 FPS paced cap
     // - Ambient cursor-gaze / mouse follow / idle vignettes / peek hover pop-out: ~23 FPS (44ms, matches 33-45ms IPC cadence)
     // - Idle awake (including calmly settled edge-peek): ~15 FPS (66ms)
-    // - Deep sleep: progressive 10 FPS (first 30s) -> 4 FPS (30s-5min) -> 2 FPS (>5min idle)
+    // - Deep sleep: progressive 10 FPS (first 30s) -> 4 FPS (30s-5min) -> 2 FPS (5-10min) -> 0 FPS freeze (>=10min, #161)
     const tier = this.computePacingTier(now);
     if (tier === 'sleep') {
       if (this.deepSleepSinceMs === 0) this.deepSleepSinceMs = now;
+      const sleepDur = Math.max(0, now - this.deepSleepSinceMs);
+      if (
+        !this.embedded &&
+        sleepDur >= DEEP_SLEEP_ZERO_FPS_AFTER_MS &&
+        this.sleepAmount > 0.98 &&
+        this.fxParticles.length === 0 &&
+        this.bubbles.length === 0 &&
+        this.mouseBadges.length === 0
+      ) {
+        this.rafId = null;
+        this.idleFrameTimer = null;
+        this.directRafPrevMs = 0;
+        this.pacingTier = 'sleep';
+        this.hibernated = true;
+        this.onDeepSleep?.();
+        return;
+      }
     } else {
       this.deepSleepSinceMs = 0;
     }
@@ -2548,18 +2613,44 @@ export class KuroCatEngine {
     this.lastActionAt = Math.max(this.lastActionAt, now);
     this.lastAmbientAt = Math.max(this.lastAmbientAt, now);
     this.deepSleepSinceMs = 0;
+    if (this.hibernated) {
+      this.hibernated = false;
+      if (this.running && !this.displaySleeping && this.rafId === null && this.idleFrameTimer === null) {
+        this.lastTime = now;
+        this.lastRenderMs = 0;
+        this.lastRenderPerfMs = 0;
+        this.directRafPrevMs = 0;
+        this.pacingTier = 'action';
+        this.rafId = requestAnimationFrame(this.renderFrame);
+      }
+      return;
+    }
     // Interrupt slower ambient/idle/sleep timers immediately on real action,
     // without defeating active 60/30 FPS action pacing timers.
     if (this.idleFrameTimer === null || this.pacingTier === 'action') return;
     window.clearTimeout(this.idleFrameTimer);
     this.idleFrameTimer = null;
     this.pacingTier = 'action';
-    this.rafId = requestAnimationFrame(this.renderFrame);
+    if (this.running && !this.displaySleeping) {
+      this.rafId = requestAnimationFrame(this.renderFrame);
+    }
   }
 
   private wakeAmbient(now = performance.now()): void {
     this.lastAmbientAt = Math.max(this.lastAmbientAt, now);
     this.deepSleepSinceMs = 0;
+    if (this.hibernated) {
+      this.hibernated = false;
+      if (this.running && !this.displaySleeping && this.rafId === null && this.idleFrameTimer === null) {
+        this.lastTime = now;
+        this.lastRenderMs = 0;
+        this.lastRenderPerfMs = 0;
+        this.directRafPrevMs = 0;
+        this.pacingTier = 'ambient';
+        this.rafId = requestAnimationFrame(this.renderFrame);
+      }
+      return;
+    }
     // Never defeat active action or ambient pacing timers on high-Hz cursor storms;
     // only promote out of slow idle/sleep timers once an ambient frame interval has elapsed.
     if (
@@ -2573,7 +2664,9 @@ export class KuroCatEngine {
     window.clearTimeout(this.idleFrameTimer);
     this.idleFrameTimer = null;
     this.pacingTier = 'ambient';
-    this.rafId = requestAnimationFrame(this.renderFrame);
+    if (this.running && !this.displaySleeping) {
+      this.rafId = requestAnimationFrame(this.renderFrame);
+    }
   }
 
   private pokeAnnoy(amount: number, now: number): void {
@@ -4477,8 +4570,12 @@ export class KuroCatEngine {
       this.gpTapR = Math.max(0, this.gpTapR - dt * 9.0);
     }
 
-    // Floating sleepy comic "Z" particles when asleep
-    if (isCatMode && this.sleepAmount > 0.68 && now >= this.nextZAt) {
+    // Floating sleepy comic "Z" particles when asleep (stop spawning shortly before 0 FPS
+    // deep hibernation so existing particles float away cleanly instead of pausing mid-air)
+    const sleepDurMs = this.deepSleepSinceMs > 0 ? Math.max(0, now - this.deepSleepSinceMs) : 0;
+    const approachingZeroFps =
+      !this.embedded && sleepDurMs >= DEEP_SLEEP_ZERO_FPS_AFTER_MS - 3_000;
+    if (isCatMode && this.sleepAmount > 0.68 && !approachingZeroFps && now >= this.nextZAt) {
       this.nextZAt = now + 1350;
       const headPt = this.spinePoint(0.18, 0);
       this.fxParticles.push({
@@ -7673,7 +7770,8 @@ export class KuroCatEngine {
       // Cache the entire static keyboard (chassis + Gaussian shadowBlur + all 65/108 unpressed keycaps & legends)
       // on an offscreen canvas so each active frame is just 1 drawImage() + 0-3 pressed keys!
       const { uniformScale } = this.getViewportTransform();
-      const cacheScale = Math.min(2, Math.max(1.5, Math.ceil(uniformScale * 2) / 2));
+      const maxCacheScale = this.isMacDesktop ? 1.5 : 2;
+      const cacheScale = Math.min(maxCacheScale, Math.max(1.5, Math.ceil(uniformScale * 2) / 2));
       const padMargin = 20;
       const cacheLogW = Math.ceil(botHalfW * 2 + padMargin * 2);
       const cacheLogH = Math.ceil(this.kbHeight + padMargin * 2);
@@ -7683,7 +7781,10 @@ export class KuroCatEngine {
         if (!this.kbCacheCanvas) this.kbCacheCanvas = document.createElement('canvas');
         this.kbCacheCanvas.width = Math.round(cacheLogW * cacheScale);
         this.kbCacheCanvas.height = Math.round(cacheLogH * cacheScale);
-        const cg = this.kbCacheCanvas.getContext('2d');
+        const cg = this.isMacDesktop
+          ? (this.kbCacheCanvas.getContext('2d', { alpha: true, willReadFrequently: true }) ??
+              this.kbCacheCanvas.getContext('2d'))
+          : this.kbCacheCanvas.getContext('2d');
         if (cg) {
           cg.clearRect(0, 0, this.kbCacheCanvas.width, this.kbCacheCanvas.height);
           cg.save();
