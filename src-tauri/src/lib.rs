@@ -8905,6 +8905,7 @@ pub fn run() {
 
             let http_handle = handle.clone();
             let agent_handle = handle.clone();
+            let mcp_port = if s.mcp_port == 0 { 27420 } else { s.mcp_port };
             if s.mcp_enabled {
                 let _ = mcp::ensure_dsh_bridge_plugin(mcp_port);
             }
