@@ -957,7 +957,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "store")))]
 pub fn create_desktop_shortcut() -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -1003,6 +1003,11 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
             err
         })
     }
+}
+
+#[cfg(all(windows, feature = "store"))]
+pub fn create_desktop_shortcut() -> Result<String, String> {
+    Err("Desktop shortcuts are managed by Windows for the Store build".to_string())
 }
 
 #[cfg(not(windows))]
