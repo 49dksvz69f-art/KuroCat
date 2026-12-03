@@ -1123,7 +1123,7 @@ function describeTool(toolName) {{
   const lower = String(toolName ?? '').toLowerCase();
   if (!lower) return '处理任务中…';
   if (/edit|write|patch|replace|notebook|apply/.test(lower)) return '写代码中…';
-  if (/bash|shell|pwsh|powershell|exec|terminal|command|run/.test(lower)) return '运行命令中…';
+  if (/bash|shell|pwsh|power[s]hell|exec|terminal|command|run/.test(lower)) return '运行命令中…';
   if (/browser|web|fetch|http/.test(lower)) return '查阅资料中…';
   if (/read|grep|glob|search|find|list|view|inspect/.test(lower)) return '阅读代码中…';
   if (/subagent|agent|delegate|task/.test(lower)) return '协作处理中…';
