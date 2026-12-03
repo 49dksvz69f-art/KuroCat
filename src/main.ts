@@ -11,7 +11,6 @@ import {
 } from './tailKeyTypes';
 import type { KuroCatEngine, PeekEdge } from './catEngine';
 import { catAudio } from './audio';
-import type { TypingSoundProfile } from './typingSoundProfile';
 import {
   AgentCompanionController,
   computeAgentBubbleAnchor,
@@ -66,7 +65,6 @@ interface AppSettings {
   soundEnabled: boolean;
   idlePurrEnabled?: boolean;
   typingSoundEnabled?: boolean;
-  typingSoundProfile?: TypingSoundProfile;
   soundVolume?: number;
   soundMuted?: boolean;
   expressionHotkeys?: boolean;
@@ -1715,7 +1713,6 @@ function syncMenuUI(): void {
   catAudio.setMuted(Boolean(settings.soundMuted));
   catAudio.setEnabled(settings.soundEnabled);
   catAudio.setIdlePurrEnabled(Boolean(settings.idlePurrEnabled));
-  catAudio.setTypingSoundProfile(settings.typingSoundProfile);
   catAudio.setTypingSoundEnabled(Boolean(settings.typingSoundEnabled));
   activateRenderEngine();
   if (tailPickerOpen) syncTailPickerSelection();
