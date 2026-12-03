@@ -147,6 +147,7 @@ const EXCLUDED_EXES: &[&str] = &[
     "mstscax.exe",
     "windowsterminal.exe",
     "cmd.exe",
+    #[cfg(not(feature = "store"))]
     "powershell.exe",
     "pwsh.exe",
     // Drawing / 3D / CAD apps (never treat as PC games)
