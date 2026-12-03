@@ -299,6 +299,10 @@ pub fn sync_obs_server(app: &AppHandle, enabled: bool, port: u16) {
     let app_handle = app.clone();
 
     let Ok(listener) = TcpListener::bind(("127.0.0.1", actual_port)) else {
+        if let Ok(mut guard) = app.state::<AppState>().settings.lock() {
+            guard.obs_enabled = false;
+            guard.obs_hide_pet = false;
+        }
         eprintln!("[KuroCat OBS] Failed to bind 127.0.0.1:{}", actual_port);
         return;
     };
