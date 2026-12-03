@@ -728,7 +728,7 @@ impl Default for AppSettings {
 pub fn app_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        let base = std::env::var("APPDATA")
+        let base = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
         base.join("kuro-cat-pet")
