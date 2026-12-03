@@ -20,7 +20,40 @@ mod privacy;
 mod tray;
 #[cfg(target_os = "macos")]
 mod trackpad;
+#[cfg(not(feature = "store"))]
 mod updater;
+#[cfg(feature = "store")]
+mod updater {
+    use tauri::AppHandle;
+
+    pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct UpdateInfo {
+        pub current_version: String,
+        pub latest_version: String,
+        pub has_update: bool,
+        pub release_url: String,
+        pub notes: Option<String>,
+    }
+
+    pub fn get_cached_update_info() -> Option<UpdateInfo> {
+        None
+    }
+
+    pub fn check_latest_update() -> Result<UpdateInfo, String> {
+        Err("Store build does not support in-app update.".to_string())
+    }
+
+    pub fn perform_update_install(_app: &AppHandle, _info: UpdateInfo) -> Result<(), String> {
+        Err("Store build does not support in-app update.".to_string())
+    }
+
+    pub fn open_url_in_browser(_url: &str) {}
+
+    pub fn start_background_update_checker(_app: AppHandle) {}
+}
 mod win_autostart;
 #[cfg(windows)]
 mod win7_layered;
@@ -39,6 +72,7 @@ use config::{
     try_save_settings, AppSettings,
 };
 use serde::{Deserialize, Serialize};
+use std::backtrace::Backtrace;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -3974,36 +4008,62 @@ async fn wait_linux_drag_end(app: AppHandle) -> bool {
 
 #[tauri::command]
 fn set_update_banner_open(state: State<'_, AppState>, open: bool) {
-    state.update_banner_open.store(open, Ordering::Relaxed);
+    let _ = open;
+    state.update_banner_open.store(false, Ordering::Relaxed);
 }
 
 #[tauri::command]
 fn get_app_version() -> String {
-    updater::CURRENT_VERSION.to_string()
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 #[tauri::command]
 fn get_cached_update_info() -> Option<updater::UpdateInfo> {
-    updater::get_cached_update_info()
+    None
 }
 
 #[tauri::command]
 async fn check_for_update() -> Result<updater::UpdateInfo, String> {
-    tauri::async_runtime::spawn_blocking(updater::check_latest_update)
-        .await
-        .map_err(|e| format!("检查更新任务异常: {}", e))?
+    Err("Store build does not support in-app update.".to_string())
 }
 
 #[tauri::command]
 async fn install_update(app: AppHandle, info: updater::UpdateInfo) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || updater::perform_update_install(&app, info))
-        .await
-        .map_err(|e| format!("安装更新任务异常: {}", e))?
+    let _ = app;
+    let _ = info;
+    Err("Store build does not support in-app update.".to_string())
 }
 
 #[tauri::command]
 fn open_release_page(url: String) {
-    updater::open_url_in_browser(&url);
+    let _ = url;
+}
+
+fn install_panic_log_hook() {
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        let log_dir = config::app_data_dir().join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("panic.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            let ts = format!("{:?}", SystemTime::now());
+            let _ = std::io::Write::write_all(
+                &mut file,
+                format!(
+                    "[{}] panic: {}\n{}\n\n",
+                    ts,
+                    panic_info,
+                    Backtrace::force_capture()
+                )
+                .as_bytes(),
+            );
+        }
+        previous_hook(panic_info);
+    }));
 }
 
 #[derive(serde::Serialize)]
@@ -7871,29 +7931,27 @@ fn win7_sync_overlay(window: tauri::WebviewWindow, rects: Vec<i32>, focus_menu: 
 #[cfg(windows)]
 fn win_elevated_webview2_user_data_folder(
     local_app_data: Option<&std::path::Path>,
-    exe_dir: &std::path::Path,
 ) -> std::path::PathBuf {
     local_app_data
         .map(|base| base.join("com.kurocat.pet").join("EBWebView-Admin"))
-        .unwrap_or_else(|| exe_dir.join("WebView2Data-Admin"))
+        .unwrap_or_else(|| config::app_data_dir().join("EBWebView-Admin"))
 }
 
 #[cfg(windows)]
 fn win_configure_local_webview2_runtime() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
     let mut found_local_rt = false;
     if std::env::var_os("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER").is_none() {
-        for candidate in ["WebView2Runtime", "WebView2"] {
-            let rt = dir.join(candidate);
-            if rt.join("msedgewebview2.exe").is_file() {
-                std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &rt);
-                found_local_rt = true;
-                break;
+        if let Some(dir) = exe_dir.as_ref() {
+            for candidate in ["WebView2Runtime", "WebView2"] {
+                let rt = dir.join(candidate);
+                if rt.join("msedgewebview2.exe").is_file() {
+                    std::env::set_var("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", &rt);
+                    found_local_rt = true;
+                    break;
+                }
             }
         }
     }
@@ -7905,7 +7963,7 @@ fn win_configure_local_webview2_runtime() {
         let udf = std::env::var_os("LOCALAPPDATA")
             .map(std::path::PathBuf::from)
             .map(|base| base.join("KuroCat").join("EBWebView-Win7"))
-            .unwrap_or_else(|| dir.join("WebView2Data"));
+            .unwrap_or_else(|| config::app_data_dir().join("EBWebView-Win7"));
         let _ = std::fs::create_dir_all(&udf);
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &udf);
     } else if win_is_elevated() && std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
@@ -7914,7 +7972,7 @@ fn win_configure_local_webview2_runtime() {
         // integrity `E_ACCESSDENIED` / `ERROR_INVALID_STATE` lock conflict while the previous
         // non-elevated `msedgewebview2.exe` is still flushing disk (#98).
         let local_app_data = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
-        let udf = win_elevated_webview2_user_data_folder(local_app_data.as_deref(), dir);
+        let udf = win_elevated_webview2_user_data_folder(local_app_data.as_deref());
         let _ = std::fs::create_dir_all(&udf);
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &udf);
     }
@@ -8508,6 +8566,8 @@ fn linux_configure_display_env() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_log_hook();
+
     // Emergency CLI escape hatch: launching with `--unlock` clears click-through lock immediately,
     // even if an existing instance is already running (its storage watcher reloads within 400ms).
     let unlock_requested = std::env::args().any(|a| a == "--unlock");
@@ -8584,6 +8644,13 @@ pub fn run() {
     let paused_for_setup = paused_guard.clone();
 
     let run_result = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            wake_and_recover_pet_window(app);
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .manage(handover_stage::HandoverStage::default())
         .manage(bubble_headroom::BubbleHeadroom::default())
         .manage(AppState {
@@ -8609,7 +8676,7 @@ pub fn run() {
             bubble_headroom::init_main_thread();
             let handle = app.handle().clone();
             let _ = APP_HANDLE_FOR_SHUTDOWN.set(handle.clone());
-            let s = settings_for_setup.lock().unwrap().clone();
+            let mut s = settings_for_setup.lock().unwrap().clone();
 
             #[cfg(target_os = "macos")]
             {
@@ -8832,14 +8899,12 @@ pub fn run() {
             start_storage_watcher(handle.clone());
             #[cfg(windows)]
             win_start_single_instance_wake_listener(handle.clone());
-            updater::start_background_update_checker(handle.clone());
             std::thread::spawn(|| {
                 companion_hooks::repair_legacy_companion_hooks_on_startup();
             });
 
             let http_handle = handle.clone();
             let agent_handle = handle.clone();
-            let mcp_port = if s.mcp_port == 0 { 27420 } else { s.mcp_port };
             if s.mcp_enabled {
                 let _ = mcp::ensure_dsh_bridge_plugin(mcp_port);
             }
