@@ -2,7 +2,44 @@
 
 mod bubble_headroom;
 mod cats;
+#[cfg(not(feature = "store"))]
 mod companion_hooks;
+#[cfg(feature = "store")]
+mod companion_hooks {
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    fn command_config(exe: &str, source: &str) -> Value {
+        let command = format!("\"{}\" --hook --source {}", exe, source);
+        json!({ "type": "command", "command": command, "timeout": 3 })
+    }
+
+    pub(crate) fn cursor_config(exe: &str) -> Value {
+        command_config(exe, "Cursor")
+    }
+
+    pub(crate) fn antigravity_config(exe: &str) -> Value {
+        command_config(exe, "Antigravity")
+    }
+
+    pub(crate) fn copilot_config(exe: &str) -> Value {
+        command_config(exe, "Copilot")
+    }
+
+    pub(crate) fn upgrade_instructions(_chinese: bool) -> String {
+        String::new()
+    }
+
+    pub(crate) fn repair_legacy_companion_hooks_on_startup() {}
+
+    #[allow(dead_code)]
+    pub(crate) fn repair_legacy_companion_hooks_in_home(
+        _home: &Path,
+        _fix_windows_shell: bool,
+    ) -> usize {
+        0
+    }
+}
 mod config;
 mod game_detect;
 mod gamepad;
