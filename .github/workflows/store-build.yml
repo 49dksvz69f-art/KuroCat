@@ -1,0 +1,97 @@
+name: store-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-store-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend deps
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Build store executable
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --features store
+
+      - name: Collect artifacts and analysis
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:GITHUB_WORKSPACE
+          $exe = Join-Path $repo 'src-tauri\target\release\KuroCat.exe'
+          if (!(Test-Path $exe)) { throw "KuroCat.exe not found: $exe" }
+
+          $out = Join-Path $repo 'ci-artifacts'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item $exe (Join-Path $out 'KuroCat.exe') -Force
+
+          Get-ChildItem (Join-Path $repo 'src-tauri\target\release') -Filter *.pdb -File |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $out $_.Name) -Force }
+
+          $msixInput = Join-Path $out 'msix-input'
+          New-Item -ItemType Directory -Force -Path $msixInput | Out-Null
+          Copy-Item (Join-Path $repo 'src-tauri\tauri.conf.json') (Join-Path $msixInput 'tauri.conf.json') -Force
+          if (Test-Path (Join-Path $repo 'src-tauri\icons')) {
+            Copy-Item (Join-Path $repo 'src-tauri\icons') (Join-Path $msixInput 'icons') -Recurse -Force
+          }
+          if (Test-Path (Join-Path $repo 'dist')) {
+            Copy-Item (Join-Path $repo 'dist') (Join-Path $msixInput 'dist') -Recurse -Force
+          }
+
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $keywords = @('KuroCat-update.exe', 'releases/latest', 'install.ps1', 'powershell')
+          $counts = @{}
+          foreach ($kw in $keywords) {
+            $needle = [System.Text.Encoding]::ASCII.GetBytes($kw)
+            $count = 0
+            for ($i = 0; $i -le $bytes.Length - $needle.Length; $i++) {
+              $ok = $true
+              for ($j = 0; $j -lt $needle.Length; $j++) {
+                if ($bytes[$i + $j] -ne $needle[$j]) { $ok = $false; break }
+              }
+              if ($ok) { $count++ }
+            }
+            $counts[$kw] = $count
+          }
+
+          $summary = [ordered]@{
+            build_time_utc = (Get-Date).ToUniversalTime().ToString('o')
+            exe_path = 'src-tauri/target/release/KuroCat.exe'
+            exe_sha256 = $sha
+            string_search_counts = $counts
+          }
+          $summary | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $out 'artifact-report.json') -Encoding UTF8
+
+          "KuroCat.exe SHA-256: $sha" | Tee-Object -FilePath (Join-Path $out 'build-key-lines.txt')
+          "String search counts:" | Tee-Object -FilePath (Join-Path $out 'build-key-lines.txt') -Append
+          ($counts | ConvertTo-Json -Depth 5) | Tee-Object -FilePath (Join-Path $out 'build-key-lines.txt') -Append
+
+      - name: Upload artifact package
+        uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-store-build-windows
+          path: |
+            ci-artifacts/KuroCat.exe
+            ci-artifacts/*.pdb
+            ci-artifacts/msix-input/**
+            ci-artifacts/artifact-report.json
+            ci-artifacts/build-key-lines.txt
