@@ -30,6 +30,13 @@ mod companion_hooks {
         String::new()
     }
 
+    pub(crate) fn hook_cli_stdout_reply(
+        _source_hint: Option<&str>,
+        _payload: &Value,
+    ) -> &'static str {
+        "{}"
+    }
+
     pub(crate) fn repair_legacy_companion_hooks_on_startup() {}
 
     #[allow(dead_code)]
