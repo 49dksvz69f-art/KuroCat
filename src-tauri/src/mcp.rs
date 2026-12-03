@@ -2562,6 +2562,12 @@ pub fn start_http_mcp_server<F, G>(
     std::thread::spawn(move || {
         let addr = format!("127.0.0.1:{}", actual_port);
         let Ok(listener) = TcpListener::bind(&addr) else {
+            enabled.store(false, Ordering::Release);
+            on_change();
+            eprintln!(
+                "[kurocat] MCP disabled: failed to bind loopback port {}",
+                actual_port
+            );
             return;
         };
         for stream_res in listener.incoming() {
